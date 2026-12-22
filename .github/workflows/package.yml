@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-latest
+    runs-on: getmac
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
