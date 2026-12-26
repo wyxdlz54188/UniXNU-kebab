@@ -91,7 +91,7 @@ include_dirs = ["soc:dts"]
 # Firmware built from our Mu-Silicium tree.
 [firmware]
 preflight = ["scripts/kebab-firmware-preflight.py"]
-# Mu-Silicium submodules the board needs (Mu_Basecore comes from {edk2}, not from the fork).
+# Mu-Silicium submodules the board needs (Mu_Basecore comes from {edk2}, pinned in feeds.toml, not from the fork).
 submodules = ["Binaries", "Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI",
   "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
 # Applied to the edk2 (Mu_Basecore) checkout by the firmware step and reverted after
@@ -118,7 +118,7 @@ packages = [
   "{tree}/drivers",
   "{tree}/drivers/DarwinBoot",
 ]
-defines = { ENABLE_SECUREBOOT = 0, DEVICE_MODEL = 0 }
+defines = { ENABLE_SECUREBOOT = 0, DEVICE_MODEL = 0, KEBAB_UFS_DUMP_ONLY = 0 }
 
 # ADT inputs. The hardware tree is dts/kebab.dts (SoC DTSI + board); the common
 # ADT generator reads the CPUs, DRAM window, GIC and UFS host from it and the
@@ -153,7 +153,10 @@ kernel_args = [
   "kt_fixed_zones=120",
   "kebabfwlog=1",
   "kebabfwlogfull=1",
-  "kebabfwlogstop=1",
+  "kebabgcc=1",
+  "kebabsmmu=1",
+  "kebabclkreq=0",
+  "kebabwatch=1",
 ]
 
 # OnePlus ABL on kebab: header v2 / 4096-byte pages. "fastboot boot" is refused by

@@ -12,7 +12,11 @@ The authoritative summary of where the port stands is
 [`porting.toml`](../porting.toml), and the repository overview is
 [`README.md`](../README.md).
 
-## Current state (2026-12-19)
+## State on 2026-12-19
+
+This section is kept as the record of that point. The current state is in the
+repository README/AGENTS and `porting.toml`; the latest measurements are the
+dated sections at the end of this file.
 
 The hardware tree and the ADT moved to the format 2 model: `dts/kebab.dts` now
 includes the shared `UniXNU-sm8250-common/dts/sm8250.dtsi` (CPUs, PSCI, GICv3,
@@ -3204,3 +3208,375 @@ configuration, OS profile), and a full native build
 `0d936747...`, payload `a117ffa1...`). `kernel.macho` stayed
 `ef7154c3...`, so the component bumps did not change the linked kernel. The
 image was not flashed.
+
+## 2026-12-21/22 — kernel UFS path, SMMU bypass banks and RPMh BCM vote
+
+The 2026-12-20/21 flash cycle separated the data-path layers. The observations
+below are from the handset unless marked otherwise.
+
+* **SMMU bypass context banks made the doorbell store retire.** The first
+  kernel image with `KebabUfsClockDxe`'s bypass context bank mapping
+  (`analysis/kerneltest-d2010e3f-boot.img`, firmware FD `233f960a...`, kernel
+  `ef7154c3...`) reached `KEBAB UFS: MARK_WR doorbell write and barrier
+  returned`. Before that, the doorbell store itself never returned. The
+  controller still did not clear `UTRLDBR` (`DBR=0x1`), so the descriptor fetch
+  remained the block.
+* **UEFI stack removal and the UTRD PRDT base.** `kerneltest2` (firmware
+  `b928759e...`, kernel `a429642f...`) removed `QcomUfsDxe`,
+  `UfsPassThruDxe`, `ScsiBusDxe` and `ScsiDiskDxe` from the kebab DSC/FDF and
+  set the UTRD `DW7` PRDT base (`0x01000000`) even for a zero-length command.
+  It showed the same `MARK_DBR` / `MARK_B` / `MARK_C` values (DBR 1, IS 0)
+  and then stopped.
+* **Kernel-side SMMU mapping.** `kerneltest3` (`17acc171...`, kernel
+  `cc0567d6...`) mapped the two streams itself after takeover. The kernel log
+  showed `0xe0` slot 2 -> bank 73 and `0x4e0` slot 3 -> bank 72 with
+  `CBAR=0x10000`, `CBA2R=1`, `SCTLR=0`, and `SMMU IDR2=0x5111` (36-bit address
+  widths). The doorbell store retired, DBR stayed 1, and the kernel recorded
+  no SMMU fault (`gfsr=0`, `syn0=0`, `syn1=0`).
+* **Clock requests, ICE and ordering.** `kerneltest4` (`ccd4713d...`, kernel
+  `ed1554e5...`) enabled CFG2 (`0x3f011300` -> `0x3f0113ff`) and AH8
+  (`0x0` -> `0x3c`) and booted with `kebabgcc=1`; the GCC branch readbacks were
+  already `0x221`/`0x1` and the roots reported `0x2`. `kerneltest5`
+  (`f6cf30fa...`, kernel `fbdb93dc...`) confirmed ICE `bypass=0x80000000`,
+  `ctrl=0`, `bist=0`; the SMMU fault registers still read zero after the
+  doorbell. `kerneltest6b` (`79b3cafb...`, kernel `63cd24d1...`) moved the
+  SMMU mapping and CFG2/AH8 writes before `start lists` and kept the ordinary
+  high DMA address; the result was unchanged (`DBR=0x1`).
+* **Low-DMA diagnostic.** The `kebab233a` boot arg had been parsed after the
+  DMA allocation, so earlier low-window tests never actually ran. After moving
+  the parse, `kerneltest6` (`dee0e434...`, kernel `63cd24d1...`) entered the
+  firmware-reserved `0x94000000` window, but the device-mapped window hit the
+  known `bzero()`/`dc zva` data abort before the first command. `IDR2=0x5111`
+  confirms the SMMU accepts 36-bit addresses, so the low window is unnecessary
+  for the current failure.
+* **NOP-first.** `kerneltest7b-val` (`ab3c4e07...`, kernel `0ecc9329...`) sent
+  an all-zero UCD transport NOP OUT before the first TUR. `NOP_PRE` and
+  `NOP_WR` printed, the store returned, and `DBR` was still `0x1`; the
+  controller fetch is not tied to the command UPIU type.
+* **RPMh BCM vote, first attempt.** `kerneltest8-bcm` (`2ec74189...`, kernel
+  `dc13210b...`) read the command database (`cmd-db` `0x80860000`, magic
+  `0x0c0330db`), mapped the apps RSC at `0x18220000` (drv-2), and sent the
+  `ufs-ddr` BCM vote. The log reached
+  `KEBAB BCM: SN7 addr ... levels 4 [...]` and then stopped before the
+  `SN7 vote ...` line. The TCS readback before the write showed `control
+  0x01000000`; the exact TCS trigger/busy handling and whether the vote itself
+  can complete are still open. The kernel was changed to read both TCS0 and
+  TCS1, choose an idle TCS, clear `TRIGGER` then `AMC ENABLE` in the
+  U-Boot/Linux order, and poll `IRQ_STATUS`; that build was interrupted before
+  it was finished, so the revised sequence had not been flashed at the time of
+  this commit.
+* **Image state.** The last flashed image at this commit is
+  `analysis/kerneltest8-bcm-2ec74189-boot.img`. The safe fallback remains
+  `analysis/fallback-new-upstream-f42cf528-boot.img`.
+
+## 2026-12-22 — upstream sync, firmware and record refresh
+
+Upstream was merged before the progress commit:
+
+* `UniXNU` merged upstream `484b8a6` as `745b26d`. The merged gitlinks carry
+  `XnuPrelink` `c9082c97`, `AppleKeyStoreState` `f08daaa` and the component
+  pins recorded in `components.toml`; the local fork's Linux host build fixes
+  remain. `docs/patches/unixnu-bootimg-dtb.patch` still applies to upstream
+  `484b8a6`, and `darwinboot-kebab.patch` still applies to DarwinBoot
+  `28bf7ae`.
+* `Mu-Silicium` (`uefi-kebab`) merged upstream `96d84de` and committed
+  `a707a02`: the UEFI UFS stack is removed from the kebab DSC/FDF,
+  `KebabUfsClockDxe` uses SMMU bypass context banks, and
+  `Resources/MuPatches/mu-basecore-kebab.patch` was rebased. The UEFI
+  diagnostics for the removed stack were dropped from the patch, and the
+  Event.c group-event hunk is now upstream, leaving the ExitBootServices
+  notification guard. The synced firmware builds as FD `c482a4ca...`; since
+  this host lacks `libuuid-devel`, the host BaseTools build needed the UUID
+  headers from a locally extracted RPM (the source and patch are unchanged).
+* The new Mu-Silicium `Common/Mu` needs the `DeviceStateLib` definitions from
+  newer Mu_Basecore, while the framework `edk2` feed still pinned
+  `cfb93724`; the first firmware build failed in
+  `ColorBarDisplayDeviceStateLib.c` on missing
+  `DEVICE_STATE_PLATFORM_MODE_8/9/10`. The device `feeds.toml` and
+  `unixnu.lock` now override the `edk2` source to Mu_Basecore `e6a6ed8`
+  (release/202608), and the firmware build succeeds with that feed.
+
+## 2026-12-22 — BCM TCS1 votes complete; the first UFS command still blocks
+
+The revised TCS sequence was built as `kerneltest9` (boot `1f084cca...`,
+kernel `7dc66c26...`, firmware FD `c482a4ca...`). It selected TCS1
+(`ctrl 0x10000`, `status 0x1`, `cmden 0x0`; TCS0 had `ctrl 0x1010000`,
+`status 0x1`, `cmden 0x3`) and printed
+`KEBAB BCM: SN7 prectrl 0x10000 -> 0x10000`, then stopped. The TCS readback
+showed the kernel had set `IRQ_ENABLE` from `0x1` to `0x7`; the first vote was
+not allowed to complete because the AP output of that TCS would raise an
+interrupt XNU has no handler for.
+
+The kernel was changed to leave `IRQ_ENABLE` untouched, poll `CMD_STATUS` and
+the TCS idle status, and print `armed` / `triggering` / `triggered` markers.
+That build is `kerneltest10` (boot `6eca5a74...`, kernel `5412ae9b...`,
+firmware FD `c482a4ca...`). It reached every BCM vote:
+
+```
+KEBAB BCM: tcs0 ctrl 0x1010000 status 0x1 cmden 0x3 wait 0x0 cmdst 0x0
+KEBAB BCM: tcs1 ctrl 0x10000 status 0x1 cmden 0x0 wait 0x0 cmdst 0x0
+KEBAB BCM: using tcs1
+KEBAB BCM: SN7 addr 0x20044 levels 4 [1650 8 1 0] vote 0x3fff value 0x6fffffff
+...
+KEBAB BCM: SN7 done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0
+...
+KEBAB BCM: SN11 done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0
+```
+
+`SN0`, `SH0`, `MC0` and `ACV` completed the same way. The votes therefore do
+retire (`IRQ_STATUS` stayed zero; `CMD_STATUS` reached `0x10101` and the TCS
+returned to idle). The sequence then printed:
+
+```
+KEBAB UFS: NOP_PRE ringing slot 0
+KEBAB UFS: NOP_WR doorbell write returned, DBR 0x1
+```
+
+The operator confirmed the `DBR` value is `0x1` and there is no line below it
+(the console is static, and USB never returns). The first UFS command still
+does not complete; the controller's subsequent register read or its descriptor
+fetch never returns. Photos: `wifi_drop/1797950246888255972728498012503.jpg`
+and `wifi_drop/17979505637808833036248061123150.jpg`.
+
+The remaining differences from the Linux path are now narrower. The live DTB
+describes two UFS bus paths in `qcom,msm-bus,vectors-KBps` (2 paths, 26 cases),
+matching Linux's `ufs-ddr` and `cpu-ufs` interconnect names:
+
+* `ufs-ddr`: UFS master to EBI. Its BCMs are `SN7`, `SN0`, `SH0`, `MC0` and
+  `ACV`; the kernel voted all five plus `SN11`. `ACV` is an enable-mask BCM
+  (`BIT(3)`), so the Linux vote is `vote_x=0`, `vote_y=8`, not the max/max
+  encoding used in this run.
+* `cpu-ufs`: APSS to `SLAVE_UFS_MEM_CFG`; the matching provider path adds
+  `SH4` (APSS `chm_apps`) and the config-NOC `CN0` (with `SN11`). Those BCMs
+  were not voted in this run.
+
+The next test adds `SH4` and `CN0`, uses the ACV enable mask, and keeps the
+successful TCS1 sequence. The last flashed image is `kerneltest10`; the safe
+fallback is `analysis/fallback-new-upstream-f42cf528-boot.img`.
+
+## 2026-12-22 — all eight BCM votes complete; the host fetch still stalls
+
+The next build, `kerneltest11` (boot `3f8643a7...`, kernel `3efcc244...`,
+firmware FD `c482a4ca...`), added `SH4` and `CN0` and changed ACV to
+`vote_x=0`, `vote_y=8` (`value 0x60000008`). The photos show all eight votes
+completing:
+
+```
+KEBAB BCM: SN7 done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0
+...
+KEBAB BCM: ACV addr 0x5007c levels 1 [1 0 0] vote_x 0x0 vote_y 0x8 value 0x60000008
+...
+KEBAB BCM: SH4 done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0
+...
+KEBAB BCM: CN0 done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0
+KEBAB UFS: NOP_PRE ringing slot 0
+KEBAB UFS: NOP_WR doorbell write returned, DBR 0x1
+```
+
+There is no `NOP_DONE` or timeout line below it (photos
+`wifi_drop/17980338803151603411972527550225.jpg` and
+`wifi_drop/17980339193244461688536579973286.jpg`). The BCM votes are therefore
+complete for both Linux paths, but the controller still cannot complete the
+first UFS fetch. The next differences are in the host/request-list state, not
+the RPMh vote:
+
+* The working reference production path (OnePlus 8 Pro `Sm8250Ufs`, and the
+  working 8T `kebab_ufs`) does not vote BCMs or write CFG2/clk_req in the
+  kernel.
+* The 8 Pro production path installs **both** `UTRLBA` and `UTMRLBA` while both
+  lists are stopped, then starts only `UTRLRSR`; our mode-2 path stops the task
+  list but leaves the firmware's `UTMRLBA` in place.
+* The 8 Pro production path disarms the AH8 idle timer (`0x18=0`); our kernel
+  currently writes 0xfc/0xe0 (clk_req/CFG2) but never reads or clears 0x18.
+* The working 8T driver's first command is a TUR with UTRD `DW0` bit 24 set;
+  the current `kerneltest10`/`kerneltest11` first command is a NOP OUT with
+  that bit clear.
+
+The next test sets both list bases, disarms AH8, and adds boot-arg switches
+for the CFG2/clk_req writes and the NOP-first choice so the two reference
+shapes can be compared without another kernel build. The last flashed image is
+`kerneltest11`; the safe fallback is
+`analysis/fallback-new-upstream-f42cf528-boot.img`.
+
+## 2026-12-23 — vendor UFSDxe reaches the kernel; both list bases still do not unblock the fetch
+
+Three images tested the firmware-side UFS initialization and the remaining
+request-list differences:
+
+* `kerneltest12` (boot `cc1bc061...`, kernel `3efcc244...`, firmware FD
+  `ab773f91...`) re-enabled the vendor `UFSDxe` together with `TzDxeLA` and
+  `PILDxe`. The handset showed **no menu and no USB**: the TZ chain black-screened
+  before the menu. Those two modules were removed again.
+* `kerneltest13` (boot `e785bde4...`, kernel `3efcc244...`, firmware FD
+  `9cee0e4d...`) kept only the vendor `UFSDxe`. It reached the kernel; the
+  photos show the UFSDxe host state, all eight BCM votes completing, and the
+  kernel's target/readback mismatch for the task-management base:
+
+```
+KEBAB UFS: install UTRLBA 0x206f30000 UTMRBA 0x206f33000
+KEBAB UFS: readback UTRLBA 0x206f30000 UTMRBA 0x9a126000
+...
+KEBAB UFS: NOP_PRE ringing slot 0
+KEBAB UFS: NOP_WR doorbell write returned, DBR 0x1
+```
+
+  The firmware's UFSDxe left its own task-management list at `0x9a126000`; the
+  production normal patch made `UTMRLBA` conditional on `kebabutmrl`, so the
+  kernel never overwrote it. The UFS host's own SMMU mapping was already the
+  `0x0e0`/bank 73 and `0x4e0`/bank 72 bypass-context form before the kernel
+  mapped it again. That mapping was installed by the firmware's
+  `KebabUfsClockDxe`, which runs after UFSDxe (UFSDxe is in `APRIORI DXE`;
+  `KebabUfsClockDxe` has `Depex TRUE` and is later in the FDF), so it is not
+  evidence of UFSDxe's original HALIOMMU domain. The photos are
+  `wifi_drop/17980372871718171528660849784466.jpg` and
+  `wifi_drop/17980373130202678371089937632273.jpg`.
+* `kerneltest14` (boot `51c9a076...`, kernel `45ada596...`, firmware FD
+  `9cee0e4d...`) made the kernel always install both bases, disarmed the AH8
+  idle timer, and used `kebabsmmu=1 kebabclkreq=0` with no BCM vote. The photo
+  confirms both bases read back correctly and the timer is zero, but the first
+  NOP still stops at the same point:
+
+```
+KEBAB UFS: install UTRLBA 0x206f30000 UTMRBA 0x206f33000
+KEBAB UFS: readback UTRLBA 0x206f30000 UTMRBA 0x206f33000
+KEBAB UFS: smmu idr0 0x4c017e57 idr1 0x6000004a idr2 0x5111
+KEBAB UFS: smmu sid 0xe0 slot 2 bank 73 before 800000e0/00000049 after 800000e0/00000049 cbar 10000 cba2r 1 sctlr 0
+KEBAB UFS: smmu sid 0x4e0 slot 3 bank 72 before 8000004e0/00000048 after 8000004e0/00000048 cbar 10000 cba2r 1 sctlr 0
+...
+KEBAB UFS: cfg2 0x3f011300 clkreq 0x0 ah8timer 0x0 pre-start
+...
+KEBAB UFS: NOP_PRE ringing slot 0
+KEBAB UFS: NOP_WR doorbell write returned, DBR 0x1
+```
+
+  Below that line the console still printed
+  `[Di]sabling local signing due to allow3rdParty = false`. The framebuffer
+  console and other CPUs are therefore alive; this is not a whole-NoC
+  deadlock, and the CPU polling the UFS MMIO may be the only wedged context.
+  The photo is `wifi_drop/1798038507788912471367213371119.jpg`. The stale
+  task-management base was therefore not the blocker, and neither was the
+  `0x18` AH8 timer (it already read zero).
+
+The kernel now has boot-arg switches for the remaining variables:
+`kebabsmmu` (default off; `1` re-installs the kernel's bypass mapping over
+UFSDxe's HALIOMMU state), `kebabclkreq` (default off; `1` restores the CFG2 and
+clk_req writes) and `kebabnonop` (`1` skips the NOP-first command and sends the
+TUR directly with the production descriptor). Two images are built from
+`kerneltest14`'s kernel and left unflashed:
+
+* `analysis/kerneltest15-smmuoff-f468cffd-boot.img` — SMMU mapping off,
+  NOP-first; tests whether preserving UFSDxe's HALIOMMU mapping fixes the fetch.
+* `analysis/kerneltest16-smmuoff-tur-da17b5f7-boot.img` — SMMU mapping off,
+TUR-first; tests the working 8T driver's command order.
+
+The 2026-12-24 follow-up below superseded this: `kerneltest15` was skipped
+because `KebabUfsClockDxe` already writes the bypass mapping, `kerneltest16`
+remains unflashed, and the first TUR+I experiment still wedged with DBR 0x1.
+A black screen with `TzDxeLA`/`PILDxe` plus the vendor `UFSDxe` remains a
+closed direction unless new firmware evidence changes the dependency picture.
+
+
+## 2026-12-24 — Experiment A/B high results: TUR+I still wedges; native SMMU streams detached; diagnostic framebuffer-map panic
+
+### Experiment A
+
+Image `analysis/expA-tur-bit24-84e62e74-boot.img` (SHA-256
+`84e62e7487d43cb9277f4e9d5c1a355429cb3028a952ac8a74844631c7504e1a`) used the
+existing kernel `45ada596...` and firmware FD `9cee0e4d...`, with boot args
+`kebabsmmu=0 kebabclkreq=0 kebab224mode=2 kebab225mode=2`. The final-screen photo
+is `wifi_drop/17981236766546824430739674749958.jpg` (SHA-256
+`85ca770571e385f311b09c16bc010c55af8a05dcaf5ea40a076492f913d703ec`).
+
+The photo confirms:
+
+- `HCE 0x1`, `HCS 0x10f`, `DBR 0x0`, `TDBR 0x0` before takeover.
+- `install UTRLBA 0x206f30000 UTMRBA 0x206f33000` and matching readback.
+- A TUR descriptor with `DW0 0x11000000`: `MARK_225_MODE 2 DW0 0x10000000`,
+  `MARK_224_MODE 2 DW0 0x11000000`, `225 req=2 act=2 DW0 0x11000000`.
+- After the doorbell, all of `MARK_WR`, `MARK_DBR read DBR 0x1`,
+  `MARK_B read IS 0x0`, `MARK_C barrier done, DBR 0x1 IS 0x0`, and
+  `smmu fault scr0 0x2d0406 gfsr 0x0 syn0 0x0 syn1 0x0` returned.
+- The wedge happened **after** `MARK_C`, inside the
+  `while (ufs_rd(REG_UTRLDBR) & 1)` polling loop
+  (`10063-kebab-bringup.patch:783-795`), with no timeout; the last console line
+  is `[Di]sabling local signing due to allow3rdParty = false`.
+- There is no `MARK_224_TUR_RETURN`.
+
+Hypothesis #5 (NOP-first or UTRD bit-24 I) is therefore excluded. The UFS
+polling context still wedges on the first command.
+
+### Experiment B high
+
+Image `analysis/expB-fwdump-high-b5cd8ebc-boot.img` (SHA-256
+`b5cd8ebc0bc7856693d734a57e2731d605a9d641e60f7639a3ca5eaedcdda9bc`) used
+dump-only firmware FD `1540999748f6717d32fc432e95ba65d25859f687179dc327d0ae62642032feed`
+and diagnostic kernel `5ecf4bac1ee3fd2ca06204e9e83c3dabac405c3eacd3738b1a9b89bd5106224c`,
+with boot args `kebabsmmu=0 kebabclkreq=0 kebabwatch=1`.
+
+The kernel's pre-takeover dump (photo
+`wifi_drop/17981238503648922021813281595110.jpg`, SHA-256
+`f89c918603db47ef0209e41fd14f1f20ebc71d85c8db3845590aea16ab98b20b`) says:
+
+- UFSDxe-native `UTRLBA 0x9a12f000`, `UTRLBAU 0x00000000`, `UTMRLBA 0x9a130000`,
+  `UTMRLBAU 0x00000000`, `UTRLRSR 0x1`, `UTMRLRSR 0x0`; `HCE 0x1`, `HCS 0x10f`.
+- SMMU `scr0 0x2d0406` (`CLIENTPD=0`, `GFRE=1`, `GFIE=1`, **`USFCFG=1`**, so
+  unidentified streams fault rather than bypass), `IDR0 0x4c017e57`,
+  `IDR1 0x6000004a`, `IDR2 0x5111`, `gfsr 0x0`, `gsyn0 0x0`, `gsyn1 0x0`.
+- No valid SMR matches `0x0e0` or `0x4e0` (`KEBAB UFS: smmu no match sid 0x0e0`
+  and `sid 0x4e0`): UFSDxe left the UFS stream entries detached.
+
+The kernel then installed its own `UTRLBA 0x206f30000` / `UTMRLBA 0x206f33000`,
+reported `HCS 0x10f` with DP/UTRLRDY/UTMRRDY/UICRDY set, and reached
+`KEBAB WATCH: NOP built UTRL 0x0000000206f30000 UCD 0x0000000206f31000` and
+`KEBAB WATCH: smmu banks 0/0 0/0 pages 128`. It next panicked before any
+observer thread started. The second photo
+(`wifi_drop/17981238213361459056645202364321.jpg`, SHA-256
+`ba595e69ca134a33ae530aef44babe4915ab663a3f483eefce914fbed9d493be`) shows the
+panic: `kmem_alloc(..., 16777216, ...): failed with 3`. The
+16,777,216-byte request matches the 16 MiB `ml_io_map(kebab_fb_pa, 0x1000000)`
+in `kebab_watch_fb_init()`.
+
+Consequently the Ring, Watch-SMMU and Watch-UFS bar states and doorbell/DBR
+observations were **not reached**; there was no watcher data from B high.
+Experiment B low was not run. The two photos do not show the firmware
+`[KUFSNATIVE]` lines; the kernel pre-takeover reads above are the available
+native-state record.
+
+The native SMMU streams are detached. Experiment C therefore reuses the
+dump-only firmware FD `1540999748f6717d32fc432e95ba65d25859f687179dc327d0ae62642032feed`
+with `kebabsmmu=1`, so UFSDxe's PHY/link state stays untouched while the kernel
+installs valid bypass mappings. Its diagnostic kernel (SHA-256
+`57833ba046e02d334474e7639d427bdc384f8894bac5deaeb1d68c3433dd4a74`) carries
+four changes: the boot-framebuffer mapping
+(`kebab_kva_on ? phystokv(kebab_fb_pa) : kebab_fb_pa`, no 16 MiB `ml_io_map`),
+`TLBIALLNSNH=0x68`/`TLBGSYNC=0x70`/`TLBGSTATUS=0x74` with the duplicate
+post-takeover map call removed, `CB_FAR_HI` at context-bank `0x64`, and a 3 s
+main heartbeat.
+
+The prepared, unflashed Experiment C images are:
+
+* `analysis/expC-dumpfw-smmu1-high-9c94b4e6-boot.img` (SHA-256
+  `9c94b4e6a683d1c754777cb265b27ce89d2dd6306e8a579226e0df2aff8b536b`), boot args
+  `... kebabsmmu=1 kebabclkreq=0 kebabwatch=1`; primary test.
+* `analysis/expC-dumpfw-smmu1-low-2d420371-boot.img` (SHA-256
+  `2d42037114f31dd3960431ea2c562a80f78eb9a9b4eb3406ff7ed03b5ad0b5f7`), same
+  plus `kebablowwin=1`; fallback `< 4 GiB` control.
+
+Both images embed FD `15409997...`, confirmed by extracting the firmware volume
+after decompressing the boot kernel (the low image's `boot.json` also records
+it). The old `analysis/expB-fwdump-low-256dba11-boot.img` is **DO NOT FLASH**:
+it carries the panicking 5ecf4bac... kernel.
+
+## 2026-12-25 — upstream sync (no device rebuild)
+
+- The local `UniXNU` fork merged upstream `ccd2dc1` (GopFramebuffer `c24022f`;
+  the macOS CursorPlane/swap-queue/mode-block update, macOS CI/security changes
+  and arm64e patch promotions) and is at `df9d72e`. `uefi-kebab` merged
+  upstream Mu-Silicium `afbb34f` and is at `236f272`.
+- The iPadOS 17 kebab device configuration is unchanged. The
+  `unixnu-bootimg-dtb.patch` still applies to upstream `ccd2dc1`
+  (`bootimg.py` is unchanged); the local Linux fork already carries it.
+- The saved Experiment C images (`9c94b4e6...` high and `2d420371...` low) were
+  built before this sync with local framework `46537e3`, kernel `57833ba0` and
+  firmware FD `15409997...`; they were not rebuilt by the sync. Experiment B
+  low remains DO NOT FLASH.
